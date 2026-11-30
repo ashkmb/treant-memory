@@ -313,7 +313,7 @@ def test_search_unchanged_shape(db, ctx_iso):
     res = search(db, emb, ctx_iso, "alphahost", limit=8)
     assert res.mode == "hybrid"
     assert res.hits
-    keys = {"namespace", "kind", "id", "type", "text", "node", "score"}
+    keys = {"namespace", "kind", "id", "type", "text", "node", "score", "source"}
     assert all(set(h) == keys for h in res.hits)
 
 
