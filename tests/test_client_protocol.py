@@ -94,7 +94,7 @@ def test_check_stale_end_to_end(db, live_url, tmp_path, monkeypatch):
     _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "initial")
     _git(repo, "mv", "old_name.py", "new_name.py")
     _git(repo, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "rename old_name to new_name")
-    short, head = _git(repo, "rev-parse", "--short", "HEAD"), _git(repo, "rev-parse", "HEAD")
+    short, head = _git(repo, "rev-parse", "--short=12", "HEAD"), _git(repo, "rev-parse", "HEAD")
     cfg = Config(url=live_url, folders={str(acme): "alpha"})
 
     res = client_stale.run(

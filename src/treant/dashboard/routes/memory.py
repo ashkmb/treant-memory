@@ -401,10 +401,14 @@ def sessions(request: Request, deps: Any, user: str) -> Response:
 
 def _resolve(request: Request, fn: Callable[[str, int], None], ok: str, back: str) -> Response:
     ws = request.path_params["ws"]
+    # Parse first: InvalidInput is a ValueError, so one try would report it as "invalid id".
     try:
-        fn(ws, int(request.path_params["flag"]))
+        item_id = int(request.path_params["flag"])
     except ValueError:
         flash(request, "error", "invalid id")
+        return redirect(back.format(ws=_q(ws)))
+    try:
+        fn(ws, item_id)
     except InvalidInput as e:
         flash(request, "error", str(e))
     else:
