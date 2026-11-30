@@ -3,7 +3,9 @@ import json
 from treant.redact import (
     MIN_LEN,
     REPLACEMENT,
+    changed_tables,
     json_needle,
+    replace_aliases,
     replace_array,
     replace_json,
     replace_text,
@@ -66,3 +68,33 @@ def test_no_match_returns_same_object_and_zero():
     new_items, count = replace_array(items, S)
     assert new_items is items and count == 0
     assert replace_text("abc", S) == ("abc", 0)
+
+
+def test_replace_aliases_drops_aliases_that_become_only_the_replacement():
+    items = ["x", S, "y " + S + S, S + S]
+    assert replace_aliases(items, S) == (["x", "y [removed][removed]", "[removed][removed]"], 5)
+    assert items == ["x", S, "y " + S + S, S + S]  # input not mutated
+
+
+def test_replace_aliases_no_match_returns_same_object_and_zero():
+    items = ["a", "[removed]"]
+    new_items, count = replace_aliases(items, S)
+    assert new_items is items and count == 0
+
+
+def test_changed_tables_adds_embeddings_when_vectors_were_dropped():
+    assert changed_tables({"ws_alpha.facts.text": 1}) == ["ws_alpha.embeddings", "ws_alpha.facts"]
+    assert changed_tables({"ws_alpha.journal_entries.text": 1}) == [
+        "ws_alpha.embeddings",
+        "ws_alpha.journal_entries",
+    ]
+    assert changed_tables({"general.nodes.aliases": 1, "control.general_queue.item": 2}) == [
+        "control.general_queue",
+        "general.embeddings",
+        "general.nodes",
+    ]
+    # No fact, node or journal entry changed: no vector was dropped.
+    assert changed_tables({"ws_alpha.versions.data": 1, "control.jobs.payload": 1}) == [
+        "control.jobs",
+        "ws_alpha.versions",
+    ]

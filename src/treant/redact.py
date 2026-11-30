@@ -65,6 +65,16 @@ def replace_array(items: list[str], needle: str) -> tuple[list[str], int]:
     return (out, total) if total else (items, 0)
 
 
+def replace_aliases(items: list[str], needle: str) -> tuple[list[str], int]:
+    """``replace_array`` for node aliases: an alias that would be only ``[removed]`` is dropped.
+    Every workspace's names and aliases join the gate's deny list, where a bare ``[removed]``
+    would block every general candidate that mentions it. The count is still occurrences."""
+    out, total = replace_array(items, needle)
+    if not total:
+        return items, 0
+    return [item for item in out if item != REPLACEMENT], total
+
+
 @dataclass(frozen=True)
 class _Column:
     schema: str | None  # None: the namespace's own schema
@@ -128,7 +138,11 @@ def _prefilter(col: _Column) -> sql.Composable:
 
 def _free_name(conn: Any, table: sql.Composable, node_id: Any, node_type: str, name: str) -> str:
     """``name``, or ``[removed]-<id>`` when another node of the same type already has it (names
-    are matched case-insensitively, as lookups do; earlier renames of this run are visible)."""
+    are matched case-insensitively, as lookups do; earlier renames of this run are visible).
+    A name that would be only ``[removed]`` always gets the id form: node names join the
+    gate's deny list, where a bare ``[removed]`` would block every candidate mentioning it."""
+    if name == REPLACEMENT:
+        return f"{REPLACEMENT}-{str(node_id)[:8]}"
     taken = conn.execute(
         sql.SQL(
             "SELECT 1 FROM {} WHERE type = %s AND lower(name) = lower(%s) AND id <> %s LIMIT 1"
@@ -145,6 +159,8 @@ def _redact_column(
     table = sql.Identifier(schema, col.table)
     keys = [sql.Identifier(k) for k in col.keys]
     rename_nodes = col.table == "nodes" and col.column == "name"
+    is_aliases = (col.table, col.column) == ("nodes", "aliases")
+    replace = replace_aliases if is_aliases else _REPLACE[col.kind]
     select = [*keys, sql.Identifier(col.column)]
     if rename_nodes:
         select.append(sql.Identifier("type"))
@@ -165,7 +181,7 @@ def _redact_column(
     nkeys = len(col.keys)
     for row in rows:
         key, value = row[:nkeys], row[nkeys]
-        new, n = _REPLACE[col.kind](value, needle)
+        new, n = replace(value, needle)
         if not n:
             continue  # the prefilter matched outside a string value (a JSON key, say)
         if rename_nodes:
@@ -181,14 +197,21 @@ def _table_exists(conn: Any, schema: str, table: str) -> bool:
     return conn.execute("SELECT to_regclass(%s)", (qualified,)).fetchone()[0] is not None
 
 
-def _jobs_running(conn: Any, ns: str) -> bool:
-    """Any running job for the workspace; for ``general``, any running job at all."""
-    if ns == "general":
-        query, params = "SELECT 1 FROM control.jobs WHERE status = 'running' LIMIT 1", ()
-    else:
-        query = "SELECT 1 FROM control.jobs WHERE status = 'running' AND workspace = %s LIMIT 1"
+def _lock_jobs(conn: Any, ns: str) -> bool:
+    """Lock the namespace's queued and running jobs (for ``general``, every such job) until
+    commit, so ``jobs.claim`` (``FOR UPDATE SKIP LOCKED``) passes them over meanwhile. True when
+    one of them is running under a live lease; a lease that expired (a worker stopped mid-job)
+    does not count: that job waits, locked, like a queued one."""
+    query = (
+        "SELECT status = 'running' AND coalesce(lease_until > now(), false) FROM control.jobs "
+        "WHERE status IN ('queued', 'running')"
+    )
+    params: tuple = ()
+    if ns != "general":
+        query += " AND workspace = %s"
         params = (ns,)
-    return conn.execute(query, params).fetchone() is not None
+    rows = conn.execute(query + " ORDER BY id FOR UPDATE", params).fetchall()
+    return any(live for (live,) in rows)
 
 
 def run(db: Database, actor: str, ns: str, needle: str, dry_run: bool) -> dict[str, int]:
@@ -199,6 +222,10 @@ def run(db: Database, actor: str, ns: str, needle: str, dry_run: bool) -> dict[s
     worker's sweep re-embeds them (``general`` is left to ``worker.embed_general``). A changed
     fact's version goes up by one with no snapshot, so an embed of the old text in flight
     stores nothing. A dry run does the same work and rolls it back, with no audit row.
+
+    A job running under a live lease refuses the run (``Conflict``); the namespace's queued and
+    running jobs are locked first, so no worker claims one until commit. ``worker.embed_general``
+    is not a job and is not covered: stop the worker before a run, dry or real.
     """
     if not isinstance(needle, str) or len(needle) < MIN_LEN:
         raise InvalidInput("value too short")
@@ -213,7 +240,7 @@ def run(db: Database, actor: str, ns: str, needle: str, dry_run: bool) -> dict[s
                 ).fetchone()
                 if registered is None:
                     raise NotFound("namespace not found")
-            if _jobs_running(conn, ns):
+            if _lock_jobs(conn, ns):
                 raise Conflict("jobs running")
             changed: dict[str, set[Any]] = {}
             for col in columns:
@@ -251,6 +278,16 @@ def run(db: Database, actor: str, ns: str, needle: str, dry_run: bool) -> dict[s
     return counts
 
 
+_VECTOR_TABLES = ("facts", "nodes", "journal_entries")
+
+
 def changed_tables(counts: dict[str, int]) -> list[str]:
-    """The ``<schema>.<table>`` names behind ``counts``, sorted and unique (for VACUUM)."""
-    return sorted({key.rsplit(".", 1)[0] for key in counts})
+    """The ``<schema>.<table>`` names behind ``counts``, sorted and unique (for VACUUM), plus
+    ``<schema>.embeddings`` where a changed fact, node or journal entry lost its vector."""
+    tables = set()
+    for key in counts:
+        schema, table, _column = key.split(".")
+        tables.add(f"{schema}.{table}")
+        if schema != "control" and table in _VECTOR_TABLES:
+            tables.add(f"{schema}.embeddings")
+    return sorted(tables)

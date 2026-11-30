@@ -9,7 +9,7 @@ from fakes import FakeEmbedder
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from treant import graph, migrate, names, worker
+from treant import graph, jobs, migrate, names, redact, worker
 from treant.errors import Conflict, InvalidInput, NotFound
 from treant.redact import REPLACEMENT, changed_tables, json_needle, run
 
@@ -90,7 +90,7 @@ def _plant_everywhere(db, ws, v) -> dict:
             (Jsonb({"notes": f"a {v} b", "list": [v, "keep"], v[:5]: 1}), rev),
         )
         fact = graph.add_fact(c, ws, "fact", f"fact {v} and {v}")
-        graph.add_node(c, ws, "instance", "service", f"svc-{v}", aliases=[v, "other"])
+        graph.add_node(c, ws, "instance", "service", f"svc-{v}", aliases=[f"a-{v}", "other"])
         c.execute(
             sql.SQL(
                 "INSERT INTO {}.versions (item_kind, item_id, version, data) "
@@ -204,7 +204,12 @@ def test_changed_tables_sorted_unique():
         "ws_alpha.nodes.aliases": 1,
         "ws_alpha.facts.text": 3,
     }
-    assert changed_tables(counts) == ["control.jobs", "ws_alpha.facts", "ws_alpha.nodes"]
+    assert changed_tables(counts) == [
+        "control.jobs",
+        "ws_alpha.embeddings",
+        "ws_alpha.facts",
+        "ws_alpha.nodes",
+    ]
     assert changed_tables({}) == []
 
 
@@ -409,8 +414,8 @@ def test_refuses_while_job_running(db, ws):
     with db.admin_tx() as c:
         fact = graph.add_fact(c, ws, "fact", f"fact {v}")
         c.execute(
-            "INSERT INTO control.jobs (workspace, kind, key, status) "
-            "VALUES (%s, 'embed', %s, 'running')",
+            "INSERT INTO control.jobs (workspace, kind, key, status, lease_until) "
+            "VALUES (%s, 'embed', %s, 'running', now() + interval '5 minutes')",
             (ws, uuid.uuid4().hex),
         )
     with pytest.raises(Conflict) as e:
@@ -437,8 +442,8 @@ def test_general_refuses_while_any_job_running(fresh_db):
     with fresh_db.admin_tx() as c:
         fact = graph.add_fact(c, "general", "fact", f"fact {v}")
         c.execute(
-            "INSERT INTO control.jobs (workspace, kind, key, status) "
-            "VALUES ('beta', 'embed', 'k', 'running')"
+            "INSERT INTO control.jobs (workspace, kind, key, status, lease_until) "
+            "VALUES ('beta', 'embed', 'k', 'running', now() + interval '5 minutes')"
         )
     with pytest.raises(Conflict):
         run(fresh_db, "cli", "general", v, False)
@@ -467,3 +472,77 @@ def test_stale_flags_optional(db, ws):
         c.execute(sql.SQL("DROP TABLE {}.stale_flags").format(sql.Identifier(s)))
         graph.add_fact(c, ws, "fact", f"fact {v}")
     assert run(db, "cli", ws, v, False) == {f"{s}.facts.text": 1}
+
+
+def test_running_job_with_expired_lease_does_not_block(db, ws):
+    # A worker stopped mid-job leaves its job 'running' with a lease that runs out.
+    v = _value()
+    with db.admin_tx() as c:
+        fact = graph.add_fact(c, ws, "fact", f"fact {v}")
+        c.execute(
+            "INSERT INTO control.jobs (workspace, kind, key, status, lease_until) "
+            "VALUES (%s, 'embed', %s, 'running', now() - interval '1 minute')",
+            (ws, uuid.uuid4().hex),
+        )
+    assert run(db, "cli", ws, v, False) == {f"{names.ws_schema(ws)}.facts.text": 1}
+    assert _fact(db, ws, fact) == (f"fact {REPLACEMENT}", 2)
+
+
+def test_jobs_locked_until_commit(db, ws, monkeypatch):
+    """A worker polling while redact runs skips the namespace's queued and stale jobs."""
+    v, kind = _value(), "redact-lock-" + uuid.uuid4().hex[:8]  # a kind no other test claims
+    with db.admin_tx() as c:
+        graph.add_fact(c, ws, "fact", f"fact {v}")
+        queued = c.execute(
+            "INSERT INTO control.jobs (workspace, kind, key, payload) "
+            "VALUES (%s, %s, 'q', %s) RETURNING id",
+            (ws, kind, Jsonb({"note": v})),
+        ).fetchone()[0]
+        stale = c.execute(
+            "INSERT INTO control.jobs (workspace, kind, key, status, lease_until) "
+            "VALUES (%s, %s, 's', 'running', now() - interval '1 minute') RETURNING id",
+            (ws, kind),
+        ).fetchone()[0]
+    claimed_during = []
+    inner = redact._redact_column
+
+    def column_then_poll(*a, **k):
+        if not claimed_during:
+            claimed_during.append(jobs.claim(db, {kind}))  # another connection, as a worker
+        return inner(*a, **k)
+
+    monkeypatch.setattr(redact, "_redact_column", column_then_poll)
+    counts = run(db, "cli", ws, v, False)
+    assert counts["control.jobs.payload"] == 1
+    assert claimed_during == [None]
+    after = {jobs.claim(db, {kind}).id, jobs.claim(db, {kind}).id}
+    assert after == {queued, stale}
+
+
+def test_alias_that_is_only_the_value_is_dropped(db, ws):
+    v = _value()
+    s = sql.Identifier(names.ws_schema(ws))
+    with db.admin_tx() as c:
+        node = graph.add_node(
+            c, ws, "instance", "service", "svc-alias-test", aliases=[v, f"x-{v}", "keep"]
+        )
+    assert run(db, "cli", ws, v, False) == {f"{names.ws_schema(ws)}.nodes.aliases": 2}
+    with db.admin_tx() as c:
+        aliases = c.execute(
+            sql.SQL("SELECT aliases FROM {}.nodes WHERE id = %s").format(s), (node,)
+        ).fetchone()[0]
+    assert aliases == [f"x-{REPLACEMENT}", "keep"]
+
+
+def test_name_that_is_only_the_value_gets_id_suffix(db, ws):
+    # No collision: a bare "[removed]" name would still join the gate's deny list.
+    v = _value()
+    s = sql.Identifier(names.ws_schema(ws))
+    with db.admin_tx() as c:
+        node = graph.add_node(c, ws, "instance", "service", v)
+    assert run(db, "cli", ws, v, False) == {f"{names.ws_schema(ws)}.nodes.name": 1}
+    with db.admin_tx() as c:
+        name = c.execute(
+            sql.SQL("SELECT name FROM {}.nodes WHERE id = %s").format(s), (node,)
+        ).fetchone()[0]
+    assert name == f"{REPLACEMENT}-{node[:8]}"
