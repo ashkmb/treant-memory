@@ -85,9 +85,7 @@ def test_update_fact_text_change_drops_embedding(db):
             "INSERT INTO ws_alpha.embeddings (item_kind, item_id, vec) VALUES ('fact', %s, %s)",
             (f, vec),
         )
-        graph.update_fact(c, "alpha", f, status="superseded")
-        n = c.execute("SELECT count(*) FROM ws_alpha.embeddings WHERE item_id = %s", (f,))
-        assert n.fetchone()[0] == 1  # status-only change keeps it
+        # Leaving 'current' drops the vector too (trigger, see tests/test_vectors.py).
         graph.update_fact(c, "alpha", f, text="changed")
         n = c.execute("SELECT count(*) FROM ws_alpha.embeddings WHERE item_id = %s", (f,))
         assert n.fetchone()[0] == 0
