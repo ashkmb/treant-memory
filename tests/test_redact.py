@@ -481,8 +481,8 @@ def test_running_job_with_expired_lease_does_not_block(db, ws):
         fact = graph.add_fact(c, ws, "fact", f"fact {v}")
         c.execute(
             "INSERT INTO control.jobs (workspace, kind, key, status, lease_until) "
-            "VALUES (%s, 'embed', %s, 'running', now() - interval '1 minute')",
-            (ws, uuid.uuid4().hex),
+            "VALUES (%s, %s, %s, 'running', now() - interval '1 minute')",
+            (ws, "redact-stale-" + uuid.uuid4().hex[:8], uuid.uuid4().hex),  # no worker claims it
         )
     assert run(db, "cli", ws, v, False) == {f"{names.ws_schema(ws)}.facts.text": 1}
     assert _fact(db, ws, fact) == (f"fact {REPLACEMENT}", 2)
