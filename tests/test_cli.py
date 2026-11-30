@@ -1064,7 +1064,10 @@ def test_redact_vacuums_changed_tables_after_commit(redact_env, monkeypatch):
     )
     monkeypatch.setattr(sys, "stdin", _Stdin(FAKE_VALUE + "\n"))
     assert cli.main(["redact", "acme"]) == 0
-    assert order == [("run", None), ("vacuum", ["ws_acme.facts", "ws_acme.nodes"])]
+    assert order == [
+        ("run", None),
+        ("vacuum", ["ws_acme.embeddings", "ws_acme.facts", "ws_acme.nodes"]),
+    ]
 
 
 def test_redact_nothing_changed_skips_vacuum(redact_env, monkeypatch, capsys):
@@ -1098,3 +1101,32 @@ def test_redact_maps_errors_to_exit_codes(redact_env, monkeypatch, capsys):
         assert cli.main(["redact", "acme"]) == code
         assert capsys.readouterr().err.strip() == msg
     assert redact_env["vacuum"] == []
+
+
+@pytest.mark.parametrize("errors", ["strict", "surrogateescape"])
+def test_redact_refuses_non_utf8_stdin_without_echoing_it(redact_env, monkeypatch, capsys, errors):
+    raw = b"zz-fake-redact-\xff0123abcd\n"
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw), "utf-8", errors=errors))
+    assert cli.main(["redact", "acme"]) == 2
+    cap = capsys.readouterr()
+    assert cap.err == "error: value is not valid text\n"
+    assert cap.out == ""
+    assert redact_env["run"] == [] and redact_env["vacuum"] == []
+
+
+def test_redact_vacuum_failure_says_the_redact_committed(redact_env, monkeypatch, capsys):
+    import psycopg
+
+    def boom(dsn, tables):
+        raise psycopg.OperationalError("connection refused " + FAKE_VALUE)
+
+    monkeypatch.setattr(cli, "_vacuum", boom)
+    monkeypatch.setattr(sys, "stdin", _Stdin(FAKE_VALUE + "\n"))
+    assert cli.main(["redact", "acme"]) == 1
+    cap = capsys.readouterr()
+    assert cap.out.splitlines()[-1] == "redacted 4 values in 3 columns"
+    assert cap.err == (
+        "error: redacted, but vacuum failed; run VACUUM (ANALYZE) on "
+        "ws_acme.embeddings, ws_acme.facts, ws_acme.nodes\n"
+    )
+    assert FAKE_VALUE not in cap.err

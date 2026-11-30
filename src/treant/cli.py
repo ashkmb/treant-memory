@@ -525,6 +525,7 @@ def _read_redact_value() -> str:
     if sys.stdin.isatty():
         return getpass.getpass("value to redact: ")
     line = sys.stdin.readline()
+    line.encode("utf-8")  # a stdin decoded with surrogateescape: refuse the stray bytes too
     return line.removesuffix("\n") if not line.endswith("\r\n") else line.removesuffix("\r\n")
 
 
@@ -537,7 +538,11 @@ def _vacuum(admin_dsn: str, tables: list[str]) -> None:
 
 
 def _cmd_redact(args: argparse.Namespace, env: Mapping[str, str]) -> int:
-    needle = _read_redact_value()
+    try:
+        needle = _read_redact_value()
+    except UnicodeError:  # its message would quote a byte of the value
+        print("error: value is not valid text", file=sys.stderr)
+        return 2
     if len(needle) < redact.MIN_LEN:
         print("error: value too short", file=sys.stderr)
         return 2
@@ -561,7 +566,15 @@ def _cmd_redact(args: argparse.Namespace, env: Mapping[str, str]) -> int:
     label = "dry run:" if args.dry_run else "redacted"
     print(f"{label} {sum(counts.values())} values in {len(counts)} columns")
     if counts and not args.dry_run:
-        _vacuum(s.admin_database_url, redact.changed_tables(counts))
+        tables = redact.changed_tables(counts)
+        try:
+            _vacuum(s.admin_database_url, tables)
+        except psycopg.Error:
+            print(
+                "error: redacted, but vacuum failed; run VACUUM (ANALYZE) on " + ", ".join(tables),
+                file=sys.stderr,
+            )
+            return 1
     return 0
 
 
