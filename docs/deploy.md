@@ -617,6 +617,28 @@ Running the script again after an interruption finishes the remaining steps.
   dashboard.
 - Session secret: replace it and recreate the dashboard; every session ends.
 
+### Redact a leaked value
+
+When a secret or other value that must not be kept ended up in a workspace (or in
+`general`), remove it from the stored text. The value is read from stdin or a hidden prompt,
+never from an argument.
+
+1. Rotate the secret first (see "Key and secret rotation"); redaction does not make a leaked
+   secret safe again.
+2. Stop the worker so nothing is rewritten while you work: `docker compose stop worker`.
+   The command refuses to run while a job for the namespace is running.
+3. Dry run, with the value in a file only you can read:
+   `treant redact acme --dry-run < leaked.txt`. It prints one line per affected column and
+   the totals, and changes nothing.
+4. Run it for real: `treant redact acme < leaked.txt`. Matching text becomes `[removed]`,
+   the vectors of changed facts, nodes and journal entries are dropped, and the changed
+   tables are vacuumed. Use `general` instead of `acme` for the shared namespace.
+5. Start the worker again: `docker compose up -d worker`. It re-embeds the cleaned items.
+6. Backups: restic snapshots keep the value until `BACKUP_KEEP` expires them, or run
+   `restic forget` on the affected snapshots.
+7. The LLM gateway and its logs have already seen the value; clear them there if you can.
+8. Remove the input file: `shred -u leaked.txt`.
+
 ### Upgrades
 
 ```sh

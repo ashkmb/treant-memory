@@ -1,3 +1,7 @@
+import io
+import logging
+import sys
+
 import psycopg
 import pytest
 from psycopg import sql
@@ -956,3 +960,141 @@ def test_stale_show_of_an_unknown_id_says_not_found(capsys, monkeypatch):
     args = argparse.Namespace(workspace="alpha", id=999999)
     assert cli._stale_show(None, args) == 1
     assert capsys.readouterr().err == "error: stale flag not found\n"
+
+
+# --- treant redact (no database: Database, redact.run and _vacuum are replaced) ---
+
+FAKE_VALUE = "zz-fake-redact-0123abcd"
+
+
+class _NoDb:
+    def __init__(self, *a, **k):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return None
+
+
+class _Stdin(io.StringIO):
+    def __init__(self, text, tty=False):
+        super().__init__(text)
+        self._tty = tty
+
+    def isatty(self):
+        return self._tty
+
+
+@pytest.fixture
+def redact_env(monkeypatch):
+    from treant import redact
+
+    monkeypatch.setenv("TREANT_ADMIN_DATABASE_URL", "postgresql://admin@127.0.0.1:1/x")
+    monkeypatch.setenv("TREANT_DATABASE_URL", "postgresql://login@127.0.0.1:1/x")
+    monkeypatch.setenv("TREANT_EMBED_URL", "http://127.0.0.1:1")
+    monkeypatch.setattr(cli, "Database", _NoDb)
+    calls = {"run": [], "vacuum": []}
+
+    def fake_run(db, actor, ns, needle, dry_run):
+        calls["run"].append((actor, ns, needle, dry_run))
+        return {"ws_acme.facts.text": 2, "ws_acme.nodes.name": 1, "ws_acme.nodes.aliases": 1}
+
+    monkeypatch.setattr(redact, "run", fake_run)
+    monkeypatch.setattr(cli, "_vacuum", lambda dsn, tables: calls["vacuum"].append(list(tables)))
+    return calls
+
+
+def test_redact_reads_stdin_and_strips_crlf(redact_env, monkeypatch, capsys):
+    for raw in (FAKE_VALUE + "\r\n", FAKE_VALUE + "\n", FAKE_VALUE + "\nsecond line\n"):
+        monkeypatch.setattr(sys, "stdin", _Stdin(raw))
+        assert cli.main(["redact", "acme"]) == 0
+    assert [c[2] for c in redact_env["run"]] == [FAKE_VALUE] * 3
+    assert all(c[:2] == ("cli", "acme") and c[3] is False for c in redact_env["run"])
+    out = capsys.readouterr().out.splitlines()
+    assert out[:3] == ["ws_acme.facts.text\t2", "ws_acme.nodes.name\t1", "ws_acme.nodes.aliases\t1"]
+    assert out[3] == "redacted 4 values in 3 columns"
+
+
+def test_redact_uses_getpass_on_tty(redact_env, monkeypatch):
+    prompts = []
+    monkeypatch.setattr(sys, "stdin", _Stdin("ignored\n", tty=True))
+    monkeypatch.setattr(cli.getpass, "getpass", lambda p: prompts.append(p) or FAKE_VALUE)
+    assert cli.main(["redact", "acme"]) == 0
+    assert prompts == ["value to redact: "]
+    assert redact_env["run"][0][2] == FAKE_VALUE
+
+
+@pytest.mark.parametrize("raw", ["", "\n", "\r\n", "1234567\n", "1234567"])
+def test_redact_refuses_short_and_empty(redact_env, monkeypatch, capsys, raw):
+    monkeypatch.setattr(sys, "stdin", _Stdin(raw))
+    assert cli.main(["redact", "acme"]) == 2
+    assert capsys.readouterr().err.strip() == "error: value too short"
+    assert redact_env["run"] == [] and redact_env["vacuum"] == []
+
+
+def test_redact_never_prints_value(redact_env, monkeypatch, capsys, caplog):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(sys, "stdin", _Stdin(FAKE_VALUE + "\n"))
+    assert cli.main(["redact", "acme"]) == 0
+    monkeypatch.setattr(sys, "stdin", _Stdin("short\n"))
+    assert cli.main(["redact", "acme"]) == 2
+    cap = capsys.readouterr()
+    assert FAKE_VALUE not in cap.out + cap.err
+    assert FAKE_VALUE not in caplog.text
+
+
+def test_redact_dry_run_skips_vacuum(redact_env, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", _Stdin(FAKE_VALUE + "\n"))
+    assert cli.main(["redact", "acme", "--dry-run"]) == 0
+    assert redact_env["run"][0][3] is True
+    assert redact_env["vacuum"] == []
+    assert capsys.readouterr().out.splitlines()[-1] == "dry run: 4 values in 3 columns"
+
+
+def test_redact_vacuums_changed_tables_after_commit(redact_env, monkeypatch):
+    order = []
+    monkeypatch.setattr(cli, "_vacuum", lambda dsn, tables: order.append(("vacuum", list(tables))))
+    from treant import redact
+
+    inner = redact.run
+    monkeypatch.setattr(
+        redact, "run", lambda *a, **k: order.append(("run", None)) or inner(*a, **k)
+    )
+    monkeypatch.setattr(sys, "stdin", _Stdin(FAKE_VALUE + "\n"))
+    assert cli.main(["redact", "acme"]) == 0
+    assert order == [("run", None), ("vacuum", ["ws_acme.facts", "ws_acme.nodes"])]
+
+
+def test_redact_nothing_changed_skips_vacuum(redact_env, monkeypatch, capsys):
+    from treant import redact
+
+    monkeypatch.setattr(redact, "run", lambda *a, **k: {})
+    monkeypatch.setattr(sys, "stdin", _Stdin(FAKE_VALUE + "\n"))
+    assert cli.main(["redact", "acme"]) == 0
+    assert redact_env["vacuum"] == []
+    assert capsys.readouterr().out.strip() == "redacted 0 values in 0 columns"
+
+
+def test_redact_maps_errors_to_exit_codes(redact_env, monkeypatch, capsys):
+    from treant import redact
+    from treant.errors import Conflict, NotFound
+
+    def raiser(exc):
+        def f(*a, **k):
+            raise exc
+
+        return f
+
+    cases = [
+        (NotFound("namespace not found"), 1, "error: namespace not found"),
+        (Conflict("jobs running"), 1, "error: stop the worker first: jobs running for acme"),
+        (InvalidInput("value too short"), 2, "error: value too short"),
+    ]
+    for exc, code, msg in cases:
+        monkeypatch.setattr(redact, "run", raiser(exc))
+        monkeypatch.setattr(sys, "stdin", _Stdin(FAKE_VALUE + "\n"))
+        assert cli.main(["redact", "acme"]) == code
+        assert capsys.readouterr().err.strip() == msg
+    assert redact_env["vacuum"] == []
