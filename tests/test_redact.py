@@ -115,8 +115,10 @@ def _plant_everywhere(db, ws, v) -> dict:
         _queue_row(c, ws, {"kind": "fact", "text": f"q {v}"})
         c.execute("INSERT INTO control.mistakes (workspace, text) VALUES (%s, %s)", (ws, f"m {v}"))
         c.execute(
-            "INSERT INTO control.jobs (workspace, kind, key, payload) VALUES (%s, %s, %s, %s)",
-            (ws, "embed", uuid.uuid4().hex, Jsonb({"note": v})),
+            # Finished, so no worker claims it; the payload still holds the value.
+            "INSERT INTO control.jobs (workspace, kind, key, payload, status) "
+            "VALUES (%s, %s, %s, %s, 'done')",
+            (ws, "embed", uuid.uuid4().hex, Jsonb({"revision_id": None, "note": v})),
         )
     return {
         f"{s}.revisions.sections": 2,
@@ -150,6 +152,16 @@ def _vectors(db, ns, ids) -> dict[str, list[float]]:
             ([str(i) for i in ids],),
         ).fetchall()
     return {i: json.loads(v) for i, v in rows}
+
+
+def _redact_jobs(db, ws) -> list[tuple]:
+    """Queued embed jobs a redact of ``ws`` left behind: (status, payload)."""
+    with db.admin_tx() as c:
+        return c.execute(
+            "SELECT status, payload FROM control.jobs "
+            "WHERE workspace = %s AND kind = 'embed' AND key LIKE 'redact:%%'",
+            (ws,),
+        ).fetchall()
 
 
 def _embed_ws(db, ws, emb):
@@ -233,6 +245,7 @@ def test_vectors_dropped_then_rebuilt(db, ws):
     assert set(_vectors(db, ws, [journal, fact, node, other])) == {journal, fact, node, other}
     run(db, "cli", ws, v, False)
     assert set(_vectors(db, ws, [journal, fact, node, other])) == {other}
+    assert _redact_jobs(db, ws) == [("queued", {"revision_id": None})]
     _embed_ws(db, ws, emb)
     vecs = _vectors(db, ws, [journal, fact, node])
     assert set(vecs) == {journal, fact, node}
@@ -269,6 +282,7 @@ def test_other_workspace_and_general_untouched(db, ws, admin_dsn, prefix):
     counts = run(db, "cli", ws, v, False)
     assert counts == {f"{names.ws_schema(ws)}.facts.text": 1}
     assert _fact(db, ws, mine)[0] == f"mine {REPLACEMENT}"
+    assert len(_redact_jobs(db, ws)) == 1 and _redact_jobs(db, other) == []
     assert _fact(db, other, theirs) == (f"theirs {v}", 1)
     assert _fact(db, "general", general) == (f"general {v}", 1)
     with db.admin_tx() as c:
@@ -303,6 +317,8 @@ def test_general_namespace(fresh_db):
     }
     assert _fact(db, "general", g_fact) == (f"general {REPLACEMENT}", 2)
     assert _fact(db, "alpha", a_fact) == (f"alpha {v}", 1)
+    for name in ("alpha", "beta", "gamma"):
+        assert _redact_jobs(db, name) == []  # general is re-embedded by worker.embed_general
     with db.admin_tx() as c:
         for table, column, kind in (
             ("facts", "text", "text"),
@@ -338,12 +354,11 @@ def test_node_name_collision_gets_suffix(db, ws):
     assert got[clash] == f"{REPLACEMENT}-{clash[:8]}"
     assert got[other_type] == f"svc-{REPLACEMENT}"
     # Two nodes that redact to the same name: one keeps it, the other gets its id suffix.
-    assert sorted([got[twin_a], got[twin_b]]) == sorted(
-        [
-            f"q-{REPLACEMENT}",
-            f"{REPLACEMENT}-{(twin_b if got[twin_a] == f'q-{REPLACEMENT}' else twin_a)[:8]}",
-        ]
-    )
+    if got[twin_a] == f"q-{REPLACEMENT}":
+        assert got[twin_b] == f"{REPLACEMENT}-{twin_b[:8]}"
+    else:
+        assert got[twin_a] == f"{REPLACEMENT}-{twin_a[:8]}"
+        assert got[twin_b] == f"q-{REPLACEMENT}"
 
 
 def test_dry_run_changes_nothing(db, ws):
@@ -354,6 +369,7 @@ def test_dry_run_changes_nothing(db, ws):
     counts = run(db, "cli", ws, v, True)
     assert counts == {f"{names.ws_schema(ws)}.facts.text": 1, "control.mistakes.text": 1}
     assert _fact(db, ws, fact) == (f"fact {v}", 1)
+    assert _redact_jobs(db, ws) == []
     with db.admin_tx() as c:
         assert _rows_with(c, "control", "mistakes", "text", "text", v, ws) == 1
         audits = c.execute(
@@ -401,6 +417,19 @@ def test_refuses_while_job_running(db, ws):
         run(db, "cli", ws, v, False)
     assert str(e.value) == "jobs running"
     assert _fact(db, ws, fact) == (f"fact {v}", 1)
+
+
+def test_queued_job_does_not_block_and_no_change_queues_nothing(db, ws):
+    v = _value()
+    with db.admin_tx() as c:
+        c.execute("INSERT INTO control.mistakes (workspace, text) VALUES (%s, %s)", (ws, v))
+        c.execute(
+            "INSERT INTO control.jobs (workspace, kind, key, payload) VALUES (%s, 'embed', %s, %s)",
+            (ws, uuid.uuid4().hex, Jsonb({"revision_id": None})),
+        )
+    # Only a mistake changed: no vector dropped, so no embed job is queued.
+    assert run(db, "cli", ws, v, False) == {"control.mistakes.text": 1}
+    assert _redact_jobs(db, ws) == []
 
 
 def test_general_refuses_while_any_job_running(fresh_db):

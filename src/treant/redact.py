@@ -6,13 +6,14 @@ parameter; it never reaches an exception, a log line or the audit row.
 """
 
 import json
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from treant import names, owner
+from treant import jobs, names, owner
 from treant.db import Database
 from treant.errors import Conflict, InvalidInput, NotFound
 
@@ -194,7 +195,8 @@ def run(db: Database, actor: str, ns: str, needle: str, dry_run: bool) -> dict[s
     """Replace every occurrence of ``needle`` in namespace ``ns`` with ``[removed]``.
 
     Returns ``{"<schema>.<table>.<column>": occurrences}`` for non-zero columns. Changed facts,
-    nodes and journal entries lose their vector (the worker's sweep re-embeds them); a changed
+    nodes and journal entries lose their vector; in a workspace an embed job is queued so the
+    worker's sweep re-embeds them (``general`` is left to ``worker.embed_general``). A changed
     fact's version goes up by one with no snapshot, so an embed of the old text in flight
     stores nothing. A dry run does the same work and rolls it back, with no audit row.
     """
@@ -239,6 +241,8 @@ def run(db: Database, actor: str, ns: str, needle: str, dry_run: bool) -> dict[s
                 )
             if dry_run:
                 raise _DryRun
+            if changed and ns != "general":  # general: worker.embed_general re-embeds
+                jobs.enqueue(conn, ns, "embed", f"redact:{uuid.uuid4()}", {"revision_id": None})
             owner.audit(
                 conn, actor, "redact", {"namespace": ns, "counts": counts, "dry_run": False}
             )
