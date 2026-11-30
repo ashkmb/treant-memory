@@ -7,3 +7,7 @@ class InvalidInput(ValueError):
 
 class NotFound(InvalidInput):
     """The item the caller named does not exist in the namespace."""
+
+
+class Conflict(Exception):
+    """The action cannot run now because of other work in progress (not a ValueError)."""
