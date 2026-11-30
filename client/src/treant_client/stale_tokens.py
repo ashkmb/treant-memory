@@ -50,9 +50,10 @@ _LOWER_UPPER = re.compile(r"[a-z][A-Z]")
 _HOST_TLD = re.compile(r"[a-z]{2,3}")
 
 # relative path in running text: one or more directory segments, then a file name;
+# it never starts inside a segment (`/opt/agent-harness/x.sh` is not `harness/x.sh`);
 # the extension and the right-hand context are checked in code
 _UNQUOTED_PATH = re.compile(
-    r"(?<![/:.~\w])(?:\.?[A-Za-z0-9_-]+/)+[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*"
+    r"(?<![/:.~\w-])(?:\.?[A-Za-z0-9_-]+/)+[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*"
 )
 _PATH_TAIL = re.compile(r"(?::\d+)?[.,;:)]*(?:\s|$)")
 

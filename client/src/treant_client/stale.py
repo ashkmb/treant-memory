@@ -3,8 +3,9 @@
 Reads the repository with ``git ls-tree HEAD`` paths and ``git grep -q`` / ``git log`` exit codes
 and commit lines only, never file contents. Sends the server only tokens that appear verbatim
 in the fact text, the ``HEAD`` commit id, and removing commit ids and subjects. Precision over
-recall: any uncertain check (git error, timeout, submodule, no evidence for a weak token)
-counts the token as present. Nothing here changes a fact; ``flag_stale`` only records a flag.
+recall: any uncertain check (git error, timeout, submodule) counts the token as present, and an
+absent token counts as missing only when a commit in the last 500 removed or renamed it.
+Nothing here changes a fact; ``flag_stale`` only records a flag.
 """
 
 from __future__ import annotations
@@ -73,16 +74,6 @@ def _word_regex(needle: str) -> str:
 def _stem(name: str) -> str:
     base, dot, _ = name.rpartition(".")
     return base if dot and base else name
-
-
-def _is_weak(token: Token) -> bool:
-    """A weak token is a common-looking name that may well never have been in the repo
-    (``GitHub``, ``os.path``, ``Node.js``, ``README.md``): it counts as missing only when
-    ``removed_in`` finds the commit that removed it. Weak: an identifier with a ``.``, or
-    with no ``_`` and no ``()``; a path with no ``/``."""
-    if token.kind == "ident":
-        return "." in token.raw or ("_" not in token.raw and not token.raw.endswith("()"))
-    return "/" not in token.needle
 
 
 class RepoIndex:
@@ -244,9 +235,12 @@ def _missing(idx: RepoIndex, tokens: list[Token]) -> list[dict]:
         if present:
             continue
         evidence = idx.removed_in(token)
-        if evidence is None and _is_weak(token):
-            continue  # precision over recall: a weak token needs a removing commit
-        commit, subject = evidence or (None, None)
+        if evidence is None:
+            # Precision over recall: a name this repository never had (another repo's path,
+            # a host path, an environment variable) is not stale, so absence alone is not
+            # enough; only a commit that removed or renamed it is.
+            continue
+        commit, subject = evidence
         out.append({"token": token.raw, "commit": commit, "subject": subject or None})
     return out
 

@@ -169,7 +169,7 @@ def test_nothing_but_fact_tokens_and_commit_data_is_sent(repo, cfg):
     sess = _sess(facts)
     _run(path, cfg, sess)
     sent = _flags(sess)
-    assert len(sent) == 2
+    assert len(sent) == 1
     texts = {f["id"]: f["text"] for f in facts}
     for args in sent:
         assert set(args) == {"fact_id", "repo", "commit", "missing"}
@@ -177,11 +177,8 @@ def test_nothing_but_fact_tokens_and_commit_data_is_sent(repo, cfg):
         for m in args["missing"]:
             assert set(m) == {"token", "commit", "subject"}
             assert m["token"] in texts[args["fact_id"]]
-    # strong tokens that never existed are missing without evidence
-    assert sent[1]["missing"] == [
-        {"token": "src/gone/thing.py", "commit": None, "subject": None},
-        {"token": "gone_helper()", "commit": None, "subject": None},
-    ]
+    # names this repository never had are not stale: only F1's rename is flagged
+    assert [a["fact_id"] for a in sent] == [F1]
 
 
 def test_weak_tokens_need_a_removing_commit(repo, cfg):
@@ -436,7 +433,7 @@ def test_unknown_file_list_counts_everything_present(repo, monkeypatch):
 
 def test_index_is_not_head(repo, cfg):
     """Only HEAD counts: a staged rename keeps the old path, a staged new file is absent."""
-    path, _, head = repo
+    path, _, _ = repo
     _git(path, "mv", "src/app/main.py", "src/app/other.py")  # staged, not committed
     (path / "src" / "tools").mkdir(parents=True)
     (path / "src" / "tools" / "staged_only.py").write_text("s = 1\n")
@@ -447,12 +444,10 @@ def test_index_is_not_head(repo, cfg):
     ]
     sess = _sess(facts)
     res = _run(path, cfg, sess)
-    assert res.status == "ok" and res.flagged == 1
-    [args] = _flags(sess)
-    assert args["fact_id"] == F2 and args["commit"] == head
-    assert args["missing"] == [
-        {"token": "src/tools/staged_only.py", "commit": None, "subject": None}
-    ]
+    # the staged rename does not hide main.py, and the staged-only file was never in HEAD's
+    # history, so neither fact is flagged
+    assert res.status == "ok" and res.checked == 2 and res.flagged == 0
+    assert _flags(sess) == []
 
 
 def test_weak_ident_with_a_removing_commit_is_flagged(repo, cfg):
@@ -592,3 +587,35 @@ def test_evidence_hash_ignores_a_short_core_abbrev(repo, cfg):
     assert _run(path, cfg, sess).flagged == 1
     commit = _flags(sess)[0]["missing"][0]["commit"]
     assert commit == _git(path, "rev-parse", "--short=12", "HEAD")
+
+
+def test_names_the_repo_never_had_are_not_flagged(repo, cfg):
+    """Another repository's paths, a host path and an environment variable are absent from
+    HEAD but were never removed from it: no flag (the three live false alarms)."""
+    path, _, _ = repo
+    facts = [
+        {"id": F1, "type": "fact", "text": "Notes: Memory/personal/agentic/show-notes.md."},
+        {"id": F2, "type": "procedure", "text": "Then sudo /opt/agent-harness/verify.sh."},
+        {"id": F3, "type": "fact", "text": "A `BOARD_TOKEN` environment variable overrides it."},
+    ]
+    sess = _sess(facts)
+    res = _run(path, cfg, sess)
+    assert res.status == "ok" and res.flagged == 0
+    assert _flags(sess) == []
+
+
+def test_a_removed_strong_path_is_still_flagged(repo, cfg):
+    path, _, _ = repo
+    (path / "src" / "jobs").mkdir(parents=True)
+    (path / "src" / "jobs" / "nightly_sync.py").write_text("x = 1\n")
+    _git(path, "add", "src/jobs/nightly_sync.py")
+    _commit(path, "add the nightly sync")
+    _git(path, "rm", "-q", "src/jobs/nightly_sync.py")
+    _commit(path, "drop the nightly sync")
+    short = _git(path, "rev-parse", "--short=12", "HEAD")
+    facts = [{"id": F1, "type": "fact", "text": "The sync lives in src/jobs/nightly_sync.py."}]
+    sess = _sess(facts)
+    assert _run(path, cfg, sess).flagged == 1
+    assert _flags(sess)[0]["missing"] == [
+        {"token": "src/jobs/nightly_sync.py", "commit": short, "subject": "drop the nightly sync"}
+    ]
