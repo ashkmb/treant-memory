@@ -15,6 +15,7 @@
 [![MCP](https://img.shields.io/badge/MCP-streamable%20HTTP-0F172A)](https://modelcontextprotocol.io/)
 [![M8ven Score](https://m8ven.ai/badge/mcp/ashkmb-treant-memory-tgexhx?v=0229938b3a4fd6986749c52d7de25b1f)](https://m8ven.ai/mcp/ashkmb-treant-memory-tgexhx?s=readme)
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/ashkmb/treant-memory)
+[![Treant MCP server](https://mcprush.com/badge/treant-mcp/card.svg)](https://mcprush.com/to/treant-mcp?ref=badge)
 
 [Quick start](#quick-start) · [Features](#features) · [How it works](#how-it-works) · [Screenshots](#screenshots) · [Deploy](#production-deployment) · [Licence](#licence)
 
