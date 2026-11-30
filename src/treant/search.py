@@ -12,7 +12,7 @@ from typing import Any, Literal
 import psycopg
 from psycopg import sql
 
-from treant import names, stale
+from treant import names, provenance, stale
 from treant.db import Database
 from treant.embed import Embedder, EmbedderUnavailable
 from treant.tokens import TokenContext
@@ -223,6 +223,14 @@ def search(
         for r in raws:
             if r.schema == ws and r.hit["kind"] == "fact" and r.hit["id"] in notes:
                 r.hit["in_doubt"] = notes[r.hit["id"]]
+        found = provenance.lookup(
+            conn,
+            names.ws_schema(ctx.workspace),
+            [(r.schema, r.hit["kind"], r.hit["id"]) for r in raws],
+        )
+        for r in raws:
+            if (r.schema, r.hit["kind"], r.hit["id"]) in found:
+                r.hit["source"] = found[(r.schema, r.hit["kind"], r.hit["id"])]
     allowed = {names.ws_schema(ctx.workspace), "general"}
     clean = [r for r in raws if r.schema in allowed]
     faults = len(raws) - len(clean)
