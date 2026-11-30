@@ -139,3 +139,10 @@ def test_checked_types():
 )
 def test_checkable(ftype, text, ok):
     assert checkable(ftype, text) is ok
+
+
+def test_no_path_starts_inside_a_hyphenated_segment():
+    assert extract_tokens("Then sudo /opt/agent-harness/verify.sh.") == []
+    assert extract_tokens("Run /srv/my-app/bin/start.sh now") == []
+    [tok] = extract_tokens("See agent-harness/docs/run.md for details.")
+    assert tok.raw == "agent-harness/docs/run.md" and tok.kind == "path"

@@ -46,9 +46,10 @@ One token per workspace, kept only in the macOS Keychain (service `treant`, acco
   code names each fact mentions with `git ls-tree` / `git grep -q` at `HEAD`, and flags a fact whose
   tokens are gone for the owner to keep or retract. It sends only tokens taken from the fact
   text plus commit ids and subjects, never file contents, and needs a token with `update` to
-  flag. Anything uncertain counts as present; a weak token (a bare file name such as
-  `README.md`, a CamelCase or dotted name such as `GitHub` or `os.path`) counts as missing only
-  when `git log` finds the commit that removed it. Run it by hand with
+  flag. Anything uncertain counts as present, and a token counts as missing only when `git log`
+  finds the commit (among the last 500) that removed or renamed it: a name the repository
+  never had, such as another repository's path or an environment variable, is not stale.
+  Run it by hand with
   `treant-client check-stale [--repo PATH] [--dry-run]` (`--dry-run` prints what would be
   flagged; the by-hand run ignores the memo).
 - launchd, every 10 minutes: `kiro-sweep` saves Kiro conversations idle for 30 minutes and
