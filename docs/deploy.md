@@ -638,7 +638,9 @@ never from an argument.
    (`ALTER SYSTEM SET ...` then `SELECT pg_reload_conf();`) and restore them afterwards.
 4. Dry run, with the value in a file only you can read:
    `treant redact acme --dry-run < leaked.txt`. It prints one line per affected column and
-   the totals, and changes nothing.
+   the totals, and changes nothing. Object keys inside JSON documents are never changed: a
+   `warning:` line names each column with rows that hold the value in a key. Remove those by
+   hand (`jsonb` edit in `psql`) after the real run.
 5. Run it for real: `treant redact acme < leaked.txt`. Matching text becomes `[removed]`,
    the vectors of changed facts, nodes and journal entries are dropped, and the changed
    tables (and the namespace's `embeddings`) are vacuumed. If the vacuum fails after the

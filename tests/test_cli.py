@@ -997,7 +997,7 @@ def redact_env(monkeypatch):
     monkeypatch.setattr(cli, "Database", _NoDb)
     calls = {"run": [], "vacuum": []}
 
-    def fake_run(db, actor, ns, needle, dry_run):
+    def fake_run(db, actor, ns, needle, dry_run, in_keys=None):
         calls["run"].append((actor, ns, needle, dry_run))
         return {"ws_acme.facts.text": 2, "ws_acme.nodes.name": 1, "ws_acme.nodes.aliases": 1}
 
@@ -1068,6 +1068,21 @@ def test_redact_vacuums_changed_tables_after_commit(redact_env, monkeypatch):
         ("run", None),
         ("vacuum", ["ws_acme.embeddings", "ws_acme.facts", "ws_acme.nodes"]),
     ]
+
+
+def test_redact_warns_about_json_keys(redact_env, monkeypatch, capsys):
+    from treant import redact
+
+    def fake_run(db, actor, ns, needle, dry_run, in_keys=None):
+        in_keys["ws_acme.revisions.sections"] = 2
+        return {"ws_acme.facts.text": 1}
+
+    monkeypatch.setattr(redact, "run", fake_run)
+    monkeypatch.setattr(sys, "stdin", _Stdin(FAKE_VALUE + "\n"))
+    assert cli.main(["redact", "acme", "--dry-run"]) == 0
+    err = capsys.readouterr().err
+    assert "warning: ws_acme.revisions.sections: 2 rows hold the value in a JSON key" in err
+    assert FAKE_VALUE not in err
 
 
 def test_redact_nothing_changed_skips_vacuum(redact_env, monkeypatch, capsys):

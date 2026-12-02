@@ -549,7 +549,8 @@ def _cmd_redact(args: argparse.Namespace, env: Mapping[str, str]) -> int:
     s = _settings(env, (*_DB, *_ADMIN))
     with Database(s.database_url, s.role_prefix) as db:
         try:
-            counts = redact.run(db, ACTOR, args.namespace, needle, args.dry_run)
+            in_keys: dict[str, int] = {}
+            counts = redact.run(db, ACTOR, args.namespace, needle, args.dry_run, in_keys)
         except NotFound:
             print("error: namespace not found", file=sys.stderr)
             return 1
@@ -565,6 +566,11 @@ def _cmd_redact(args: argparse.Namespace, env: Mapping[str, str]) -> int:
         print(f"{key}\t{n}")
     label = "dry run:" if args.dry_run else "redacted"
     print(f"{label} {sum(counts.values())} values in {len(counts)} columns")
+    for key, rows in in_keys.items():
+        print(
+            f"warning: {key}: {rows} rows hold the value in a JSON key, left in place",
+            file=sys.stderr,
+        )
     if counts and not args.dry_run:
         tables = redact.changed_tables(counts)
         try:

@@ -36,6 +36,7 @@ _WS_PLACES = [
     (None, "revisions", "sections", "json"),
     (None, "journal_entries", "text", "text"),
     (None, "facts", "text", "text"),
+    (None, "facts", "wait_concept", "text"),
     (None, "nodes", "name", "text"),
     (None, "nodes", "aliases", "array"),
     (None, "versions", "data", "json"),
@@ -90,6 +91,7 @@ def _plant_everywhere(db, ws, v) -> dict:
             (Jsonb({"notes": f"a {v} b", "list": [v, "keep"], v[:5]: 1}), rev),
         )
         fact = graph.add_fact(c, ws, "fact", f"fact {v} and {v}")
+        graph.add_fact(c, ws, "fact", "waits for a concept", wait_concept=f"concept {v}")
         graph.add_node(c, ws, "instance", "service", f"svc-{v}", aliases=[f"a-{v}", "other"])
         c.execute(
             sql.SQL(
@@ -124,6 +126,7 @@ def _plant_everywhere(db, ws, v) -> dict:
         f"{s}.revisions.sections": 2,
         f"{s}.journal_entries.text": 1,
         f"{s}.facts.text": 2,
+        f"{s}.facts.wait_concept": 1,
         f"{s}.nodes.name": 1,
         f"{s}.nodes.aliases": 1,
         f"{s}.versions.data": 1,
@@ -546,3 +549,31 @@ def test_name_that_is_only_the_value_gets_id_suffix(db, ws):
             sql.SQL("SELECT name FROM {}.nodes WHERE id = %s").format(s), (node,)
         ).fetchone()[0]
     assert name == f"{REPLACEMENT}-{node[:8]}"
+
+
+def test_value_in_json_key_is_reported_and_left(db, ws):
+    v = _value()
+    s = names.ws_schema(ws)
+    rev = _revision(db, ws, "key-session", DAY1)
+    with db.admin_tx() as c:
+        c.execute(
+            sql.SQL("UPDATE {}.revisions SET sections = %s WHERE id = %s").format(
+                sql.Identifier(s)
+            ),
+            (Jsonb({"notes": f"a {v}", "nested": [{f"k-{v}": "x"}]}), rev),
+        )
+    for dry_run in (True, False):
+        in_keys: dict[str, int] = {}
+        counts = run(db, "cli", ws, v, dry_run, in_keys)
+        assert counts == {f"{s}.revisions.sections": 1}
+        assert in_keys == {f"{s}.revisions.sections": 1}
+    with db.admin_tx() as c:
+        sections = c.execute(
+            sql.SQL("SELECT sections FROM {}.revisions WHERE id = %s").format(sql.Identifier(s)),
+            (rev,),
+        ).fetchone()[0]
+    assert sections == {"notes": f"a {REPLACEMENT}", "nested": [{f"k-{v}": "x"}]}
+    # Only a key holds it now: nothing to replace, still reported.
+    in_keys = {}
+    assert run(db, "cli", ws, v, False, in_keys) == {}
+    assert in_keys == {f"{s}.revisions.sections": 1}

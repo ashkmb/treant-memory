@@ -56,6 +56,15 @@ def replace_json(value: Any, needle: str) -> tuple[Any, int]:
     return value, 0
 
 
+def json_keys_hold(value: Any, needle: str) -> bool:
+    """``needle`` appears in an object key at any depth (``replace_json`` leaves keys alone)."""
+    if isinstance(value, dict):
+        return any(needle in k or json_keys_hold(v, needle) for k, v in value.items())
+    if isinstance(value, list):
+        return any(json_keys_hold(v, needle) for v in value)
+    return False
+
+
 def replace_array(items: list[str], needle: str) -> tuple[list[str], int]:
     out, total = [], 0
     for item in items:
@@ -91,6 +100,8 @@ _WORKSPACE_COLUMNS = (
     _Column(None, "revisions", "sections", "json"),
     _Column(None, "journal_entries", "text", "text", item_kind="journal"),
     _Column(None, "facts", "text", "text", item_kind="fact"),
+    # The general concept an unattached fact waits for; not embedded, so no vector goes.
+    _Column(None, "facts", "wait_concept", "text"),
     _Column(None, "nodes", "name", "text", item_kind="node"),
     _Column(None, "nodes", "aliases", "array", item_kind="node"),
     _Column(None, "versions", "data", "json", keys=("item_kind", "item_id", "version")),
@@ -154,8 +165,9 @@ def _free_name(conn: Any, table: sql.Composable, node_id: Any, node_type: str, n
 
 def _redact_column(
     conn: Any, schema: str, col: _Column, ns: str, needle: str
-) -> tuple[int, list[Any]]:
-    """Replace in one column; returns the occurrence count and the keys of changed rows."""
+) -> tuple[int, list[Any], int]:
+    """Replace in one column; returns the occurrence count, the keys of changed rows and the
+    number of rows that still hold the value in a JSON object key (left in place)."""
     table = sql.Identifier(schema, col.table)
     keys = [sql.Identifier(k) for k in col.keys]
     rename_nodes = col.table == "nodes" and col.column == "name"
@@ -177,11 +189,13 @@ def _redact_column(
         sql.SQL(", ").join(keys),
         sql.SQL(", ").join(sql.Placeholder() for _ in keys),
     )
-    total, changed = 0, []
+    total, changed, in_keys = 0, [], 0
     nkeys = len(col.keys)
     for row in rows:
         key, value = row[:nkeys], row[nkeys]
         new, n = replace(value, needle)
+        if col.kind == "json" and json_keys_hold(value, needle):
+            in_keys += 1
         if not n:
             continue  # the prefilter matched outside a string value (a JSON key, say)
         if rename_nodes:
@@ -189,7 +203,7 @@ def _redact_column(
         conn.execute(update, (Jsonb(new) if col.kind == "json" else new, *key))
         total += n
         changed.append(key[0])
-    return total, changed
+    return total, changed, in_keys
 
 
 def _table_exists(conn: Any, schema: str, table: str) -> bool:
@@ -214,7 +228,14 @@ def _lock_jobs(conn: Any, ns: str) -> bool:
     return any(live for (live,) in rows)
 
 
-def run(db: Database, actor: str, ns: str, needle: str, dry_run: bool) -> dict[str, int]:
+def run(
+    db: Database,
+    actor: str,
+    ns: str,
+    needle: str,
+    dry_run: bool,
+    in_keys: dict[str, int] | None = None,
+) -> dict[str, int]:
     """Replace every occurrence of ``needle`` in namespace ``ns`` with ``[removed]``.
 
     Returns ``{"<schema>.<table>.<column>": occurrences}`` for non-zero columns. Changed facts,
@@ -222,6 +243,9 @@ def run(db: Database, actor: str, ns: str, needle: str, dry_run: bool) -> dict[s
     worker's sweep re-embeds them (``general`` is left to ``worker.embed_general``). A changed
     fact's version goes up by one with no snapshot, so an embed of the old text in flight
     stores nothing. A dry run does the same work and rolls it back, with no audit row.
+
+    Object keys of JSON documents are never changed. When ``in_keys`` is given, it receives
+    ``{"<schema>.<table>.<column>": rows}`` for rows that still hold the value in a key.
 
     A job running under a live lease refuses the run (``Conflict``); the namespace's queued and
     running jobs are locked first, so no worker claims one until commit. ``worker.embed_general``
@@ -247,9 +271,12 @@ def run(db: Database, actor: str, ns: str, needle: str, dry_run: bool) -> dict[s
                 col_schema = col.schema or schema
                 if col.optional and not _table_exists(conn, col_schema, col.table):
                     continue
-                n, keys = _redact_column(conn, col_schema, col, ns, needle)
+                n, keys, key_rows = _redact_column(conn, col_schema, col, ns, needle)
+                name = f"{col_schema}.{col.table}.{col.column}"
                 if n:
-                    counts[f"{col_schema}.{col.table}.{col.column}"] = n
+                    counts[name] = n
+                if key_rows and in_keys is not None:
+                    in_keys[name] = key_rows
                 if col.item_kind and keys:
                     changed.setdefault(col.item_kind, set()).update(keys)
             for item_kind, ids in sorted(changed.items()):

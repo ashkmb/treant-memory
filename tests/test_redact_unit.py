@@ -4,6 +4,7 @@ from treant.redact import (
     MIN_LEN,
     REPLACEMENT,
     changed_tables,
+    json_keys_hold,
     json_needle,
     replace_aliases,
     replace_array,
@@ -98,3 +99,11 @@ def test_changed_tables_adds_embeddings_when_vectors_were_dropped():
         "control.jobs",
         "ws_alpha.versions",
     ]
+
+
+def test_json_keys_hold_any_depth():
+    assert json_keys_hold({"a": [{"x" + S: 1}]}, S)
+    assert json_keys_hold({S: 1}, S)
+    assert not json_keys_hold({"a": S, "b": [S, {"c": S}]}, S)
+    assert not json_keys_hold([S, "x"], S)
+    assert not json_keys_hold(S, S)
