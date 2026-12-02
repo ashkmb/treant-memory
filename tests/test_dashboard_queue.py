@@ -231,8 +231,9 @@ def test_retry_dead_jobs_audits_ids(fresh_db, client):
     _dead(fresh_db, "k2", kind="embed")
     _dead(fresh_db, "k3", ws="beta")
     body = client.get("/jobs").text
-    assert "k1" in body and "k2" in body
-    assert "k1" not in client.get("/jobs?status=queued").text
+    # Match the key's table cell: a bare "k1" also turns up inside random tokens.
+    assert ">k1</td>" in body and ">k2</td>" in body
+    assert ">k1</td>" not in client.get("/jobs?status=queued").text
     assert client.get("/jobs?status=zzz").status_code == 400
     r = _post(client, "/jobs/retry-dead", ws="alpha", kind="distill")
     assert r.status_code == 303
