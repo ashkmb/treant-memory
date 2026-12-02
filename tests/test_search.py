@@ -36,7 +36,10 @@ def _embed_ws(db, ws, emb, journals=False):
             worker._upsert(conn, schema, items, vecs)
 
 
-def test_search_finds_own_and_general_only(db, ctx_a):
+def test_search_finds_own_and_general_only(fresh_db, ctx_a):
+    # Its own database: on the shared one, facts other tests leave in alpha and general can
+    # push these out of the top 20, depending on test order.
+    db = fresh_db
     m, emb = _marker(), FakeEmbedder()
     with db.ws_tx("alpha") as c:
         a = graph.add_fact(c, "alpha", "fact", f"alpha note {m}")
