@@ -617,6 +617,44 @@ Running the script again after an interruption finishes the remaining steps.
   dashboard.
 - Session secret: replace it and recreate the dashboard; every session ends.
 
+### Redact a leaked value
+
+When a secret or other value that must not be kept ended up in a workspace (or in
+`general`), remove it from the stored text. The value is read from stdin or a hidden prompt,
+never from an argument.
+
+1. Rotate the secret first (see "Key and secret rotation"); redaction does not make a leaked
+   secret safe again.
+2. Stop the worker so nothing is rewritten while you work: `docker compose stop worker`.
+   Do this before the dry run too: both refuse to run while a job for the namespace (for
+   `general`, any job) is running under a live lease. The command also holds the namespace's
+   queued and running jobs locked until it commits, but the worker's `general` embedding pass
+   (`worker.embed_general`) is not a job and is not covered, so the worker must be stopped.
+   A worker stopped mid-job leaves that job shown as running (`treant jobs list`) until its
+   lease expires, at most 5 minutes after it was claimed; wait that long and try again.
+3. Make sure Postgres does not log statements during the run, since statement logging can
+   write the bound value to the server log: `SHOW log_statement;` must be `none` and
+   `SHOW log_min_duration_statement;` must be `-1`. If not, turn them off for the run
+   (`ALTER SYSTEM SET ...` then `SELECT pg_reload_conf();`) and restore them afterwards.
+4. Dry run, with the value in a file only you can read:
+   `treant redact acme --dry-run < leaked.txt`. It prints one line per affected column and
+   the totals, and changes nothing. Object keys inside JSON documents are never changed: a
+   `warning:` line names each column with rows that hold the value in a key. Remove those by
+   hand (`jsonb` edit in `psql`) after the real run.
+5. Run it for real: `treant redact acme < leaked.txt`. Matching text becomes `[removed]`,
+   the vectors of changed facts, nodes and journal entries are dropped, and the changed
+   tables (and the namespace's `embeddings`) are vacuumed. If the vacuum fails after the
+   redact committed, the command says so and names the tables to `VACUUM (ANALYZE)` by hand.
+6. A workspace value may already have been published to `general`: run it a second time
+   with `general` instead of `acme` (`treant redact general < leaked.txt`, dry run first).
+   A workspace run never touches `general`; a `general` run changes only `general` and the
+   pending general queue of every workspace.
+7. Start the worker again: `docker compose up -d worker`. It re-embeds the cleaned items.
+8. Backups: restic snapshots keep the value until `BACKUP_KEEP` expires them, or run
+   `restic forget` on the affected snapshots.
+9. The LLM gateway and its logs have already seen the value; clear them there if you can.
+10. Remove the input file: `shred -u leaked.txt`.
+
 ### Upgrades
 
 ```sh

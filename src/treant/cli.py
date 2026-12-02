@@ -5,6 +5,7 @@ printed; errors are a category, never an exception message.
 """
 
 import argparse
+import getpass
 import json
 import logging
 import os
@@ -28,6 +29,7 @@ from treant import (
     migrate,
     names,
     owner,
+    redact,
     restore,
     sessions,
     settings,
@@ -38,7 +40,7 @@ from treant.backends import BackendBadReply, BackendUnavailable
 from treant.config import Settings
 from treant.db import Database
 from treant.embed import Embedder, EmbedderUnavailable, HttpEmbedder
-from treant.errors import InvalidInput
+from treant.errors import Conflict, InvalidInput, NotFound
 
 log = logging.getLogger("treant.cli")
 
@@ -517,6 +519,71 @@ def _cmd_duplicates(args: argparse.Namespace, env: Mapping[str, str]) -> int:
     return 0
 
 
+def _read_redact_value() -> str:
+    """The value comes from a hidden prompt on a terminal, else the first stdin line; it is
+    never an argument, so it stays out of the process list and shell history."""
+    if sys.stdin.isatty():
+        return getpass.getpass("value to redact: ")
+    line = sys.stdin.readline()
+    line.encode("utf-8")  # a stdin decoded with surrogateescape: refuse the stray bytes too
+    return line.removesuffix("\n") if not line.endswith("\r\n") else line.removesuffix("\r\n")
+
+
+def _vacuum(admin_dsn: str, tables: list[str]) -> None:
+    """VACUUM (ANALYZE) each table so dead row versions holding the old value are reclaimed."""
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        for table in tables:
+            schema, name = table.split(".", 1)
+            conn.execute(sql.SQL("VACUUM (ANALYZE) {}").format(sql.Identifier(schema, name)))
+
+
+def _cmd_redact(args: argparse.Namespace, env: Mapping[str, str]) -> int:
+    try:
+        needle = _read_redact_value()
+    except UnicodeError:  # its message would quote a byte of the value
+        print("error: value is not valid text", file=sys.stderr)
+        return 2
+    if len(needle) < redact.MIN_LEN:
+        print("error: value too short", file=sys.stderr)
+        return 2
+    s = _settings(env, (*_DB, *_ADMIN))
+    with Database(s.database_url, s.role_prefix) as db:
+        try:
+            in_keys: dict[str, int] = {}
+            counts = redact.run(db, ACTOR, args.namespace, needle, args.dry_run, in_keys)
+        except NotFound:
+            print("error: namespace not found", file=sys.stderr)
+            return 1
+        except Conflict:
+            print(
+                f"error: stop the worker first: jobs running for {args.namespace}", file=sys.stderr
+            )
+            return 1
+        except InvalidInput:
+            print("error: value too short", file=sys.stderr)
+            return 2
+    for key, n in counts.items():
+        print(f"{key}\t{n}")
+    label = "dry run:" if args.dry_run else "redacted"
+    print(f"{label} {sum(counts.values())} values in {len(counts)} columns")
+    for key, rows in in_keys.items():
+        print(
+            f"warning: {key}: {rows} rows hold the value in a JSON key, left in place",
+            file=sys.stderr,
+        )
+    if counts and not args.dry_run:
+        tables = redact.changed_tables(counts)
+        try:
+            _vacuum(s.admin_database_url, tables)
+        except psycopg.Error:
+            print(
+                "error: redacted, but vacuum failed; run VACUUM (ANALYZE) on " + ", ".join(tables),
+                file=sys.stderr,
+            )
+            return 1
+    return 0
+
+
 def _cmd_schemas(args: argparse.Namespace, env: Mapping[str, str]) -> int:
     s = _settings(env, _ADMIN)
     with psycopg.connect(s.admin_database_url) as conn:
@@ -823,6 +890,11 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("namespace", help="a workspace name, or general")
     c.add_argument("--threshold", type=float, default=browse.DUPLICATE_THRESHOLD)
     c.set_defaults(fn=_cmd_duplicates)
+
+    c = sub.add_parser("redact", help="replace a leaked value (read from stdin) with [removed]")
+    c.add_argument("namespace", help="a workspace name, or general")
+    c.add_argument("--dry-run", action="store_true")
+    c.set_defaults(fn=_cmd_redact)
 
     sub.add_parser("schemas").set_defaults(fn=_cmd_schemas)
     sub.add_parser("isolation-test").set_defaults(fn=_cmd_isolation)
